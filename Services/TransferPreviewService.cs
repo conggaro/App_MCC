@@ -1,13 +1,18 @@
 using DbTransferTool.Configuration;
 using DbTransferTool.Database;
+using DbTransferTool.Models;
 using DbTransferTool.Repositories;
 
 namespace DbTransferTool.Services;
 
 public sealed class TransferPreviewService(AppSettings settings)
 {
+    private const int LookbackDays = 32;
+
     public async Task RunAsync(CancellationToken cancellationToken)
     {
+        settings.TargetDb.Validate(nameof(settings.TargetDb));
+
         var networkChecker = new NetworkChecker();
         await networkChecker.CheckAsync("SourceDb", settings.SourceDb.NetworkCheck, cancellationToken);
 
@@ -15,39 +20,75 @@ public sealed class TransferPreviewService(AppSettings settings)
 
         var tester = new DbConnectionTester();
         await tester.TestAsync("SourceDb", settings.SourceDb, cancellationToken);
+        await tester.TestAsync("TargetDb", settings.TargetDb, cancellationToken);
 
         var sourceRepository = new SourceRepository(settings.SourceDb);
-        var rows = await sourceRepository.PreviewAsync(cancellationToken);
+        var sourceRows = await sourceRepository.GetRecentIoInfoAsync(LookbackDays, cancellationToken);
 
         Console.WriteLine();
-        Console.WriteLine($"Preview rows: {rows.Count}");
-        PrintRows(rows);
+        Console.WriteLine($"Source rows (last {LookbackDays} days): {sourceRows.Count}");
 
-        Console.WriteLine();
-        Console.WriteLine("Target insert is not executed yet. Waiting for business mapping approval.");
-    }
+        var mappedRows = IoInfoToSwipeDataMapper.Map(sourceRows);
+        var skippedInvalid = sourceRows.Count - mappedRows.Count;
 
-    private static void PrintRows(IReadOnlyList<IReadOnlyDictionary<string, object?>> rows)
-    {
-        if (rows.Count == 0)
+        Console.WriteLine($"Mapped rows: {mappedRows.Count}");
+        if (skippedInvalid > 0)
         {
-            Console.WriteLine("No data returned.");
+            Console.WriteLine($"Skipped invalid rows: {skippedInvalid}");
+        }
+
+        PrintSampleRows(mappedRows);
+
+        var fromDate = ValTimeNormalizer.ToSecondPrecision(DateTime.Today.AddDays(-LookbackDays));
+        var targetRepository = new TargetRepository(settings.TargetDb);
+        var existingKeys = await targetRepository.GetExistingKeysAsync(fromDate, cancellationToken);
+
+        var uniqueRows = new List<AtSwipeDataRecord>();
+        var duplicateCount = 0;
+
+        foreach (var row in mappedRows)
+        {
+            var key = new SwipeDataKey(row.ITimeId, row.ValTime);
+            if (!existingKeys.Add(key))
+            {
+                duplicateCount++;
+                continue;
+            }
+
+            uniqueRows.Add(row);
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Duplicate rows skipped: {duplicateCount}");
+        Console.WriteLine($"Rows to insert: {uniqueRows.Count}");
+
+        if (uniqueRows.Count == 0)
+        {
+            Console.WriteLine("No new rows to insert.");
             return;
         }
 
-        foreach (var row in rows)
-        {
-            Console.WriteLine(string.Join(" | ", row.Select(column => $"{column.Key}={FormatValue(column.Value)}")));
-        }
+        var inserted = await targetRepository.InsertAsync(uniqueRows, cancellationToken);
+
+        Console.WriteLine();
+        Console.WriteLine($"Inserted rows: {inserted}");
     }
 
-    private static string FormatValue(object? value)
+    private static void PrintSampleRows(IReadOnlyList<AtSwipeDataRecord> rows)
     {
-        return value switch
+        if (rows.Count == 0)
         {
-            null => "NULL",
-            DateTime dateTime => dateTime.ToString("yyyy-MM-dd HH:mm:ss"),
-            _ => Convert.ToString(value) ?? string.Empty
-        };
+            Console.WriteLine("No mapped data.");
+            return;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("Sample mapped rows:");
+
+        foreach (var row in rows.Take(5))
+        {
+            Console.WriteLine(
+                $"ITIME_ID={row.ITimeId} | WORKING_DAY={row.WorkingDay:yyyy-MM-dd} | VALTIME={row.ValTime:yyyy-MM-dd HH:mm:ss}");
+        }
     }
 }

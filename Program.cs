@@ -10,8 +10,9 @@ try
         cts.Cancel();
     };
 
-    var configPath = args.Length > 0 ? args[0] : "appsettings.json";
-    var settings = SettingsLoader.Load(configPath);
+  var settings = args.Length > 0
+      ? SettingsLoader.Load(args[0])
+      : SettingsLoader.LoadEmbedded();
 
     var service = new TransferPreviewService(settings);
     await service.RunAsync(cts.Token);
